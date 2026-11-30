@@ -3,11 +3,10 @@ package main
 import (
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/noborus/stackmemo/internal/store"
@@ -47,82 +46,27 @@ func run(args []string, stdout, stderr io.Writer) error {
 	switch opts.command {
 	case "init":
 		if len(opts.args) != 0 || len(opts.tags) != 0 {
-			return errors.New("init does not accept a message or tags")
+			return errors.New("init does not accept arguments or tags")
 		}
 		if err := store.Initialize(opts.dbPath); err != nil {
 			return err
 		}
 		fmt.Fprintln(stdout, "Initialized", opts.dbPath)
 		return nil
-	case "add":
-		if len(opts.args) > 1 {
-			return errors.New("add accepts at most one message argument")
-		}
-		content, err := addContent(opts.args, stderr)
-		if err != nil {
-			return err
-		}
-		db, err := store.Open(opts.dbPath)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		id, err := db.Add(content, opts.tags)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "Added note %d\n", id)
-		return nil
-	case "delete":
-		if len(opts.tags) != 0 || len(opts.args) > 1 {
-			return errors.New("delete accepts at most one ID and no tags")
-		}
-		var id int64
-		if len(opts.args) == 1 {
-			id, err = strconv.ParseInt(opts.args[0], 10, 64)
-			if err != nil || id < 1 {
-				return fmt.Errorf("invalid note ID %q", opts.args[0])
-			}
-		}
-		db, err := store.Open(opts.dbPath)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
-		deletedID, err := db.Delete(id)
-		if err != nil {
-			return err
-		}
-		fmt.Fprintf(stdout, "Deleted note %d\n", deletedID)
-		return nil
 	case "":
 		if len(opts.args) != 0 {
-			return errors.New("no command specified; use `stackmemo add` to add a note")
-		}
-		if len(opts.tags) > 0 {
-			for _, tag := range opts.tags {
-				if strings.TrimSpace(tag) == "" {
-					return errors.New("tags must not be empty")
-				}
-			}
+			return errors.New("no command specified; use `stackmemo -t TAG` to display sheets")
 		}
 		db, err := store.Open(opts.dbPath)
 		if err != nil {
 			return err
 		}
 		defer db.Close()
-		note, err := db.Latest(opts.tags)
+		sheets, err := db.Sheets(opts.tags)
 		if err != nil {
 			return err
 		}
-		_, err = io.WriteString(stdout, note.Content)
-		if err != nil {
-			return err
-		}
-		if !strings.HasSuffix(note.Content, "\n") {
-			_, err = io.WriteString(stdout, "\n")
-		}
-		return err
+		return writeSheets(stdout, sheets)
 	default:
 		return fmt.Errorf("unknown command %q", opts.command)
 	}
@@ -168,7 +112,7 @@ func parseArgs(args []string) (options, error) {
 }
 
 func isCommand(value string) bool {
-	return value == "init" || value == "add" || value == "delete"
+	return value == "init"
 }
 
 func defaultDatabasePath() (string, error) {
@@ -186,66 +130,79 @@ func defaultDatabasePath() (string, error) {
 	return filepath.Join(dataHome, "stackmemo", "stackmemo.db"), nil
 }
 
-func addContent(args []string, stderr io.Writer) (string, error) {
-	if len(args) == 1 {
-		if strings.TrimSpace(args[0]) == "" {
-			return "", errors.New("note content must not be empty")
+func writeSheets(w io.Writer, sheets []store.Sheet) error {
+	for i, sheet := range sheets {
+		if i > 0 {
+			if _, err := io.WriteString(w, "\n"); err != nil {
+				return err
+			}
 		}
-		return args[0], nil
+		if _, err := fmt.Fprintf(w, "### %s\n\n", escapeMarkdown(sheet.Name)); err != nil {
+			return err
+		}
+		if err := writeMarkdownRow(w, sheet.Columns); err != nil {
+			return err
+		}
+		separators := make([]string, len(sheet.Columns))
+		for i := range separators {
+			separators[i] = "---"
+		}
+		if err := writeMarkdownRow(w, separators); err != nil {
+			return err
+		}
+		for _, row := range sheet.Rows {
+			cells := make([]string, len(row))
+			for i, value := range row {
+				cells[i] = valueString(value)
+			}
+			if err := writeMarkdownRow(w, cells); err != nil {
+				return err
+			}
+		}
 	}
-
-	content, err := editNote(stderr)
-	if err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(content) == "" {
-		return "", errors.New("note content must not be empty")
-	}
-	return content, nil
+	return nil
 }
 
-func editNote(stderr io.Writer) (string, error) {
-	tmp, err := os.CreateTemp("", "stackmemo-*.txt")
-	if err != nil {
-		return "", fmt.Errorf("create editor file: %w", err)
+func writeMarkdownRow(w io.Writer, cells []string) error {
+	if _, err := io.WriteString(w, "|"); err != nil {
+		return err
 	}
-	name := tmp.Name()
-	if err := tmp.Close(); err != nil {
-		os.Remove(name)
-		return "", fmt.Errorf("close editor file: %w", err)
+	for _, cell := range cells {
+		if _, err := fmt.Fprintf(w, " %s |", escapeMarkdown(cell)); err != nil {
+			return err
+		}
 	}
-	defer os.Remove(name)
+	_, err := io.WriteString(w, "\n")
+	return err
+}
 
-	editor := os.Getenv("EDITOR")
-	if editor == "" {
-		editor = "vi"
+func valueString(value any) string {
+	switch value := value.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(value)
+	default:
+		return fmt.Sprint(value)
 	}
-	fields := strings.Fields(editor)
-	if len(fields) == 0 {
-		return "", errors.New("EDITOR is empty")
-	}
-	cmd := exec.Command(fields[0], append(fields[1:], name)...)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = stderr
-	if err := cmd.Run(); err != nil {
-		return "", fmt.Errorf("run editor %q: %w", fields[0], err)
-	}
-	content, err := os.ReadFile(name)
-	if err != nil {
-		return "", fmt.Errorf("read editor file: %w", err)
-	}
-	return string(content), nil
+}
+
+func escapeMarkdown(value string) string {
+	value = html.EscapeString(value)
+	value = strings.ReplaceAll(value, "|", "&#124;")
+	value = strings.ReplaceAll(value, "\r\n", "<br>")
+	value = strings.ReplaceAll(value, "\n", "<br>")
+	value = strings.ReplaceAll(value, "\r", "<br>")
+	return value
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage:
-  stackmemo [--db PATH] [-t TAG ...]
-  stackmemo [--db PATH] init
-  stackmemo [--db PATH] add [MESSAGE] [-t TAG ...]
-  stackmemo [--db PATH] delete [ID]
+	fmt.Fprintln(w, `	Usage:
+	  stackmemo [--db PATH] -t TAG [-t TAG ...]
+	  stackmemo [--db PATH] init
 
-With no command, display the latest note. If ID is omitted, delete the latest note.
-The database defaults to $STACKMEMO_DB or $XDG_DATA_HOME/stackmemo/stackmemo.db.
-When add has no MESSAGE, the editor in $EDITOR (or vi) is opened.`)
+	With no command, display all sheets that have every specified tag as Markdown tables.
+	At least one tag is required when displaying sheets.
+	The database defaults to $STACKMEMO_DB or $XDG_DATA_HOME/stackmemo/stackmemo.db.
+	Sheet creation and record editing are not currently supported.`)
 }

@@ -7,20 +7,24 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	_ "modernc.org/sqlite"
 )
 
-var ErrNotFound = errors.New("note not found")
+var ErrNotFound = errors.New("sheet not found")
+
+var uuidV7Pattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 
 type DB struct {
 	db *sql.DB
 }
 
-type Note struct {
-	ID      int64
-	Content string
+type Sheet struct {
+	Name    string
+	Columns []string
+	Rows    [][]any
 }
 
 func Initialize(path string) error {
@@ -33,17 +37,12 @@ func Initialize(path string) error {
 	}
 	defer db.Close()
 	_, err = db.Exec(`
-		CREATE TABLE IF NOT EXISTS notes (
-			id INTEGER PRIMARY KEY AUTOINCREMENT,
-			content TEXT NOT NULL,
-			created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-		);
-		CREATE TABLE IF NOT EXISTS note_tags (
-			note_id INTEGER NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+		CREATE TABLE IF NOT EXISTS sheet_tags (
+			sheet_name TEXT NOT NULL,
 			tag TEXT NOT NULL,
-			PRIMARY KEY (note_id, tag)
+			PRIMARY KEY (sheet_name, tag)
 		);
-		CREATE INDEX IF NOT EXISTS note_tags_tag_idx ON note_tags(tag);
+		CREATE INDEX IF NOT EXISTS sheet_tags_tag_idx ON sheet_tags(tag);
 	`)
 	if err != nil {
 		return fmt.Errorf("create schema: %w", err)
@@ -83,92 +82,123 @@ func open(path, mode string) (*sql.DB, error) {
 	return db, nil
 }
 
-func (db *DB) Add(content string, tags []string) (int64, error) {
-	tx, err := db.db.Begin()
-	if err != nil {
-		return 0, fmt.Errorf("begin add note: %w", err)
+func (db *DB) Sheets(tags []string) ([]Sheet, error) {
+	if len(tags) == 0 {
+		return nil, errors.New("at least one tag is required")
 	}
-	result, err := tx.Exec(`INSERT INTO notes(content) VALUES (?)`, content)
-	if err != nil {
-		tx.Rollback()
-		return 0, fmt.Errorf("insert note: %w", err)
-	}
-	id, err := result.LastInsertId()
-	if err != nil {
-		tx.Rollback()
-		return 0, fmt.Errorf("get note ID: %w", err)
-	}
+	cleanTags := make([]string, 0, len(tags))
 	for _, tag := range tags {
 		tag = strings.TrimSpace(tag)
 		if tag == "" {
-			tx.Rollback()
-			return 0, errors.New("tags must not be empty")
+			return nil, errors.New("tags must not be empty")
 		}
-		if _, err := tx.Exec(`INSERT OR IGNORE INTO note_tags(note_id, tag) VALUES (?, ?)`, id, tag); err != nil {
-			tx.Rollback()
-			return 0, fmt.Errorf("insert note tag: %w", err)
-		}
+		cleanTags = append(cleanTags, tag)
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, fmt.Errorf("commit note: %w", err)
+	tags = unique(cleanTags)
+	args := make([]any, 0, len(tags)+1)
+	placeholders := make([]string, len(tags))
+	for i, tag := range tags {
+		placeholders[i] = "?"
+		args = append(args, tag)
 	}
-	return id, nil
-}
 
-func (db *DB) Latest(tags []string) (Note, error) {
-	query := `SELECT id, content FROM notes`
-	args := make([]any, 0, len(tags))
-	if len(tags) > 0 {
-		placeholders := make([]string, len(tags))
-		for i, tag := range tags {
-			tag = strings.TrimSpace(tag)
-			if tag == "" {
-				return Note{}, errors.New("tags must not be empty")
-			}
-			placeholders[i] = "?"
-			args = append(args, tag)
-		}
-		query += ` WHERE id IN (
-			SELECT note_id FROM note_tags
-			WHERE tag IN (` + strings.Join(placeholders, ",") + `)
-			GROUP BY note_id
-			HAVING COUNT(DISTINCT tag) = ?
-		)`
-		args = append(args, len(unique(tags)))
-	}
-	query += ` ORDER BY id DESC LIMIT 1`
-
-	var note Note
-	err := db.db.QueryRow(query, args...).Scan(&note.ID, &note.Content)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Note{}, ErrNotFound
-	}
+	query := `SELECT sheet_name FROM sheet_tags
+		WHERE tag IN (` + strings.Join(placeholders, ",") + `)
+		GROUP BY sheet_name
+		HAVING COUNT(DISTINCT tag) = ?
+		ORDER BY sheet_name`
+	args = append(args, len(tags))
+	rows, err := db.db.Query(query, args...)
 	if err != nil {
-		return Note{}, fmt.Errorf("find latest note: %w", err)
+		return nil, fmt.Errorf("find sheets by tags: %w", err)
 	}
-	return note, nil
-}
+	var names []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("read sheet name: %w", err)
+		}
+		if !uuidV7Pattern.MatchString(name) {
+			rows.Close()
+			return nil, fmt.Errorf("invalid UUIDv7 sheet name %q", name)
+		}
+		names = append(names, name)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("iterate sheet names: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close sheet names: %w", err)
+	}
+	if len(names) == 0 {
+		return nil, ErrNotFound
+	}
 
-func (db *DB) Delete(id int64) (int64, error) {
-	if id == 0 {
-		note, err := db.Latest(nil)
+	sheets := make([]Sheet, 0, len(names))
+	for _, name := range names {
+		sheet, err := db.readSheet(name)
 		if err != nil {
-			return 0, err
+			return nil, err
 		}
-		id = note.ID
+		sheets = append(sheets, sheet)
 	}
-	result, err := db.db.Exec(`DELETE FROM notes WHERE id = ?`, id)
+	return sheets, nil
+}
+
+func (db *DB) readSheet(name string) (Sheet, error) {
+	quotedName := quoteIdentifier(name)
+	rows, err := db.db.Query(`PRAGMA table_info(` + quotedName + `)`)
 	if err != nil {
-		return 0, fmt.Errorf("delete note: %w", err)
+		return Sheet{}, fmt.Errorf("inspect sheet %q: %w", name, err)
 	}
-	count, err := result.RowsAffected()
+	sheet := Sheet{Name: name}
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var column, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &column, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return Sheet{}, fmt.Errorf("read columns for sheet %q: %w", name, err)
+		}
+		sheet.Columns = append(sheet.Columns, column)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return Sheet{}, fmt.Errorf("iterate columns for sheet %q: %w", name, err)
+	}
+	if err := rows.Close(); err != nil {
+		return Sheet{}, fmt.Errorf("close columns for sheet %q: %w", name, err)
+	}
+	if len(sheet.Columns) == 0 {
+		return Sheet{}, fmt.Errorf("sheet table %q does not exist or has no columns", name)
+	}
+
+	rows, err = db.db.Query(`SELECT * FROM ` + quotedName)
 	if err != nil {
-		return 0, fmt.Errorf("check deleted note: %w", err)
+		return Sheet{}, fmt.Errorf("read sheet %q: %w", name, err)
 	}
-	if count == 0 {
-		return 0, ErrNotFound
+	defer rows.Close()
+	for rows.Next() {
+		values := make([]any, len(sheet.Columns))
+		destinations := make([]any, len(values))
+		for i := range values {
+			destinations[i] = &values[i]
+		}
+		if err := rows.Scan(destinations...); err != nil {
+			return Sheet{}, fmt.Errorf("read row from sheet %q: %w", name, err)
+		}
+		sheet.Rows = append(sheet.Rows, values)
 	}
-	return id, nil
+	if err := rows.Err(); err != nil {
+		return Sheet{}, fmt.Errorf("iterate rows for sheet %q: %w", name, err)
+	}
+	return sheet, nil
+}
+
+func quoteIdentifier(value string) string {
+	return `"` + strings.ReplaceAll(value, `"`, `""`) + `"`
 }
 
 func (db *DB) Close() error {
