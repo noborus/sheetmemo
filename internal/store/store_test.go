@@ -69,6 +69,67 @@ func TestSheetsByTags(t *testing.T) {
 	}
 }
 
+func TestDrop(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sheets.db")
+	if err := Initialize(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const first = "0192f0a0-7c00-7000-8000-000000000001"
+	const second = "0192f0a0-7c00-7000-8000-000000000002"
+	const missingTable = "0192f0a0-7c00-7000-8000-000000000003"
+	const unregistered = "0192f0a0-7c00-7000-8000-000000000004"
+	_, err = db.db.Exec(`
+			CREATE TABLE "` + first + `" (value TEXT);
+			CREATE TABLE "` + second + `" (value TEXT);
+			CREATE TABLE "` + unregistered + `" (value TEXT);
+			INSERT INTO "` + second + `" VALUES ('kept');
+			INSERT INTO sheet_tags VALUES
+				('` + first + `', 'work'), ('` + first + `', 'urgent'),
+				('` + second + `', 'work'), ('` + missingTable + `', 'orphan');
+		`)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := db.Drop(first); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, first).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("dropped table count = %d, error = %v", count, err)
+	}
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM sheet_tags WHERE sheet_name = ?`, first).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("dropped tag count = %d, error = %v", count, err)
+	}
+	sheets, err := db.Sheets([]string{"work"})
+	if err != nil || len(sheets) != 1 || sheets[0].Name != second || len(sheets[0].Rows) != 1 || sheets[0].Rows[0][0] != "kept" {
+		t.Fatalf("remaining sheets = %#v, error = %v", sheets, err)
+	}
+	for _, name := range []string{first, unregistered} {
+		if err := db.Drop(name); !errors.Is(err, ErrNotFound) {
+			t.Errorf("Drop(%q) error = %v, want ErrNotFound", name, err)
+		}
+	}
+	if err := db.Drop(`sheet_tags"; DROP TABLE sheet_tags;--`); err == nil {
+		t.Fatal("invalid UUID accepted")
+	}
+	if err := db.Drop(missingTable); err == nil {
+		t.Fatal("drop with missing table succeeded")
+	}
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM sheet_tags WHERE sheet_name = ?`, missingTable).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("orphaned tag count = %d, error = %v; want rollback", count, err)
+	}
+	if err := db.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?`, unregistered).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("unregistered table count = %d, error = %v", count, err)
+	}
+}
+
 func TestSheetsErrors(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sheets.db")
 	if err := Initialize(path); err != nil {

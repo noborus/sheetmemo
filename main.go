@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/noborus/stackmemo/internal/store"
@@ -18,6 +19,8 @@ type options struct {
 	tags    []string
 	args    []string
 	help    bool
+	csv     store.CSVOptions
+	csvOpts bool
 }
 
 func main() {
@@ -28,6 +31,10 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
+	return runWithInput(args, os.Stdin, stdout, stderr)
+}
+
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	opts, err := parseArgs(args)
 	if err != nil {
 		return err
@@ -45,7 +52,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 
 	switch opts.command {
 	case "init":
-		if len(opts.args) != 0 || len(opts.tags) != 0 {
+		if len(opts.args) != 0 || len(opts.tags) != 0 || opts.csvOpts {
 			return errors.New("init does not accept arguments or tags")
 		}
 		if err := store.Initialize(opts.dbPath); err != nil {
@@ -53,7 +60,53 @@ func run(args []string, stdout, stderr io.Writer) error {
 		}
 		fmt.Fprintln(stdout, "Initialized", opts.dbPath)
 		return nil
+	case "import":
+		if len(opts.args) != 1 {
+			return errors.New("import requires one CSV file path (or - for standard input)")
+		}
+		var input io.Reader = stdin
+		if opts.args[0] != "-" {
+			file, err := os.Open(opts.args[0])
+			if err != nil {
+				return fmt.Errorf("open CSV: %w", err)
+			}
+			defer file.Close()
+			input = file
+		}
+		db, err := store.Open(opts.dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		result, err := db.ImportCSV(input, opts.tags, opts.csv)
+		if err != nil {
+			return err
+		}
+		if result.TruncatedRows > 0 {
+			if _, err := fmt.Fprintf(stderr, "warning: %d rows had extra columns truncated; increase -ir to include them\n", result.TruncatedRows); err != nil {
+				return err
+			}
+		}
+		_, err = fmt.Fprintln(stdout, "Imported", result.Name)
+		return err
+	case "drop":
+		if len(opts.args) != 1 || len(opts.tags) != 0 || opts.csvOpts {
+			return errors.New("drop requires exactly one sheet UUID and does not accept tags or CSV options")
+		}
+		db, err := store.Open(opts.dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if err := db.Drop(opts.args[0]); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(stdout, "Dropped", opts.args[0])
+		return err
 	case "":
+		if opts.csvOpts {
+			return errors.New("CSV input options require the import command")
+		}
 		if len(opts.args) != 0 {
 			return errors.New("no command specified; use `stackmemo -t TAG` to display sheets")
 		}
@@ -73,7 +126,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 }
 
 func parseArgs(args []string) (options, error) {
-	opts := options{}
+	opts := options{csv: store.CSVOptions{Delimiter: ',', PreRead: 1}}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
@@ -82,6 +135,36 @@ func parseArgs(args []string) (options, error) {
 			return opts, nil
 		case arg == "-h" || arg == "--help":
 			opts.help = true
+		case arg == "-ih":
+			opts.csv.Header = true
+			opts.csvOpts = true
+		case arg == "-id" || arg == "-ir" || arg == "-is" || arg == "-inull":
+			i++
+			if i == len(args) {
+				return options{}, fmt.Errorf("%s requires a value", arg)
+			}
+			opts.csvOpts = true
+			value := args[i]
+			switch arg {
+			case "-id":
+				decoded, err := strconv.Unquote("'" + value + "'")
+				if err != nil || len([]rune(decoded)) != 1 {
+					return options{}, fmt.Errorf("invalid CSV delimiter %q", value)
+				}
+				opts.csv.Delimiter = []rune(decoded)[0]
+			case "-ir", "-is":
+				n, err := strconv.Atoi(value)
+				if err != nil || n < 0 || (arg == "-ir" && n == 0) {
+					return options{}, fmt.Errorf("invalid value %q for %s", value, arg)
+				}
+				if arg == "-ir" {
+					opts.csv.PreRead = n
+				} else {
+					opts.csv.Skip = n
+				}
+			case "-inull":
+				opts.csv.Null = &value
+			}
 		case arg == "-t" || arg == "--tag":
 			i++
 			if i == len(args) {
@@ -98,6 +181,8 @@ func parseArgs(args []string) (options, error) {
 			opts.dbPath = args[i]
 		case strings.HasPrefix(arg, "--db="):
 			opts.dbPath = strings.TrimPrefix(arg, "--db=")
+		case arg == "-" && opts.command == "import":
+			opts.args = append(opts.args, arg)
 		case strings.HasPrefix(arg, "-"):
 			return options{}, fmt.Errorf("unknown option %q", arg)
 		case opts.command == "" && isCommand(arg):
@@ -112,7 +197,7 @@ func parseArgs(args []string) (options, error) {
 }
 
 func isCommand(value string) bool {
-	return value == "init"
+	return value == "init" || value == "import" || value == "drop"
 }
 
 func defaultDatabasePath() (string, error) {
@@ -200,9 +285,15 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `	Usage:
 	  stackmemo [--db PATH] -t TAG [-t TAG ...]
 	  stackmemo [--db PATH] init
+	  stackmemo [--db PATH] import -t TAG [-t TAG ...] [-ih] [-id DELIMITER] [-ir N] [-is N] [-inull VALUE] FILE
+	  stackmemo [--db PATH] drop UUID
 
 	With no command, display all sheets that have every specified tag as Markdown tables.
 	At least one tag is required when displaying sheets.
 	The database defaults to $STACKMEMO_DB or $XDG_DATA_HOME/stackmemo/stackmemo.db.
-	Sheet creation and record editing are not currently supported.`)
+	Import CSV into a new sheet; use - for standard input.
+	CSV defaults to no header and columns c1, c2, ...; -ih uses the first row as column names.
+	-id sets the delimiter, -ir the number of records to preread, -is records to skip,
+	and -inull a value to convert to SQL NULL.
+	Drop permanently deletes the specified sheet and its tags.`)
 }

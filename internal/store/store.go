@@ -147,6 +147,35 @@ func (db *DB) Sheets(tags []string) ([]Sheet, error) {
 	return sheets, nil
 }
 
+func (db *DB) Drop(name string) error {
+	if !uuidV7Pattern.MatchString(name) {
+		return fmt.Errorf("invalid UUIDv7 sheet name %q", name)
+	}
+	tx, err := db.db.Begin()
+	if err != nil {
+		return fmt.Errorf("begin drop: %w", err)
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`DELETE FROM sheet_tags WHERE sheet_name = ?`, name)
+	if err != nil {
+		return fmt.Errorf("delete sheet tags: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("count deleted sheet tags: %w", err)
+	}
+	if count == 0 {
+		return fmt.Errorf("%w: %s", ErrNotFound, name)
+	}
+	if _, err := tx.Exec(`DROP TABLE ` + quoteIdentifier(name)); err != nil {
+		return fmt.Errorf("drop sheet %q: %w", name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit drop: %w", err)
+	}
+	return nil
+}
+
 func (db *DB) readSheet(name string) (Sheet, error) {
 	quotedName := quoteIdentifier(name)
 	rows, err := db.db.Query(`PRAGMA table_info(` + quotedName + `)`)

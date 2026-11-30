@@ -3,9 +3,13 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/noborus/stackmemo/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -39,6 +43,104 @@ func TestParseArgs(t *testing.T) {
 				t.Fatalf("parseArgs() = %+v, want %+v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestRunImportCSV(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "data.csv")
+	dbPath := filepath.Join(dir, "db")
+	if err := os.WriteFile(path, []byte("name,value\nalpha,01\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "import", "-ih", "-t", "work", path}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(stdout.String(), "Imported ") {
+		t.Fatalf("import output = %q", stdout.String())
+	}
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "-t", "work"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "| name | value |") || !strings.Contains(stdout.String(), "| alpha | 01 |") {
+		t.Fatalf("unexpected sheet output: %q", stdout.String())
+	}
+
+	stdout.Reset()
+	if err := runWithInput([]string{"--db", dbPath, "import", "-t", "stdin", "-"}, strings.NewReader("a\nb,c\n"), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stderr.String(), "1 rows had extra columns truncated") {
+		t.Fatalf("missing truncation warning: %q", stderr.String())
+	}
+}
+
+func TestRunImportCSVOptions(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "db")
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	args := []string{"--db", dbPath, "import", "-t", "options", "-ih", "-id", `\t`, "-is", "1", "-ir", "2", "-inull", "", "-"}
+	if err := runWithInput(args, strings.NewReader("skip\nname\t\none\t\tthree\n"), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "-t", "options"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "| name | c2 | c3 |") || !strings.Contains(stdout.String(), "| one |  | three |") || stderr.Len() != 0 {
+		t.Fatalf("output = %q, stderr = %q", stdout.String(), stderr.String())
+	}
+	for _, args := range [][]string{
+		{"import", "-t", "x", "-ir", "0", "-"},
+		{"import", "-t", "x", "-is", "-1", "-"},
+		{"import", "-t", "x", "-id", "ab", "-"},
+		{"-ih", "-t", "x"},
+	} {
+		if err := runWithInput(args, strings.NewReader("a"), &stdout, &stderr); err == nil {
+			t.Errorf("run(%v) succeeded, want error", args)
+		}
+	}
+}
+
+func TestRunDrop(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "db")
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := runWithInput([]string{"--db", dbPath, "import", "-t", "work", "-"}, strings.NewReader("value\n"), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(stdout.String(), "Imported "))
+	for _, args := range [][]string{
+		{"--db", dbPath, "drop"},
+		{"--db", dbPath, "drop", name, "extra"},
+		{"--db", dbPath, "drop", "-t", "work", name},
+		{"--db", dbPath, "drop", "-ih", name},
+	} {
+		if err := run(args, &stdout, &stderr); err == nil {
+			t.Errorf("run(%v) succeeded, want error", args)
+		}
+	}
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "drop", name}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if got := stdout.String(); got != "Dropped "+name+"\n" {
+		t.Fatalf("drop output = %q", got)
+	}
+	if err := run([]string{"--db", dbPath, "-t", "work"}, &stdout, &stderr); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("show dropped sheet error = %v, want ErrNotFound", err)
 	}
 }
 
