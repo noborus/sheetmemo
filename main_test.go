@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
-	"github.com/noborus/stackmemo/internal/store"
+	"github.com/noborus/sheetmemo/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -46,7 +47,50 @@ func TestParseArgs(t *testing.T) {
 	}
 }
 
+func TestRenamedDatabasePaths(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("SHEETMEMO_DB", "")
+	t.Setenv("STACKMEMO_DB", filepath.Join(dir, "legacy.db"))
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	defaultPath := filepath.Join(dir, "data", "sheetmemo", "sheetmemo.db")
+	if _, err := os.Stat(defaultPath); err != nil {
+		t.Fatalf("new default database: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "legacy.db")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy environment variable was used: %v", err)
+	}
+
+	envPath := filepath.Join(dir, "env.db")
+	t.Setenv("SHEETMEMO_DB", envPath)
+	if err := run([]string{"init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(envPath); err != nil {
+		t.Fatalf("SHEETMEMO_DB database: %v", err)
+	}
+	explicitPath := filepath.Join(dir, "explicit.db")
+	if err := run([]string{"--db", explicitPath, "init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(explicitPath); err != nil {
+		t.Fatalf("--db database: %v", err)
+	}
+
+	t.Setenv("SHEETMEMO_DB", "")
+	t.Setenv("XDG_DATA_HOME", "relative")
+	path, err := defaultDatabasePath()
+	if err != nil || path != filepath.Join(dir, ".local", "share", "sheetmemo", "sheetmemo.db") {
+		t.Fatalf("fallback database path = %q, error = %v", path, err)
+	}
+}
+
 func TestRunImportCSV(t *testing.T) {
+	t.Setenv("PAGER", "")
 	dir := t.TempDir()
 	path := filepath.Join(dir, "data.csv")
 	dbPath := filepath.Join(dir, "db")
@@ -82,6 +126,7 @@ func TestRunImportCSV(t *testing.T) {
 }
 
 func TestRunImportCSVOptions(t *testing.T) {
+	t.Setenv("PAGER", "")
 	dbPath := filepath.Join(t.TempDir(), "db")
 	var stdout, stderr bytes.Buffer
 	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
@@ -112,6 +157,7 @@ func TestRunImportCSVOptions(t *testing.T) {
 }
 
 func TestRunDrop(t *testing.T) {
+	t.Setenv("PAGER", "")
 	dbPath := filepath.Join(t.TempDir(), "db")
 	var stdout, stderr bytes.Buffer
 	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
@@ -145,7 +191,8 @@ func TestRunDrop(t *testing.T) {
 }
 
 func TestRunInitAndShowSheets(t *testing.T) {
-	dbPath := t.TempDir() + "/stackmemo.db"
+	t.Setenv("PAGER", "")
+	dbPath := filepath.Join(t.TempDir(), "sheetmemo.db")
 	var stdout, stderr bytes.Buffer
 
 	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
@@ -202,6 +249,59 @@ line two');
 		if err := run([]string{command}, &stdout, &stderr); err == nil {
 			t.Errorf("run(%q) succeeded, want unsupported command error", command)
 		}
+	}
+}
+
+func TestRunPager(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("PAGER", "exit 7")
+	pager := filepath.Join(dir, "test pager")
+	if err := os.WriteFile(pager, []byte("#!/bin/sh\nprintf 'pager:%s\\n' \"$1\"\ncat\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "db")
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWithInput([]string{"--db", dbPath, "import", "-t", "work", "-"}, strings.NewReader("value\n"), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PAGER", "'"+pager+"' --example")
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "-t", "work"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if got := stdout.String(); !strings.HasPrefix(got, "pager:--example\n") || !strings.Contains(got, "| value |") {
+		t.Fatalf("pager output = %q", got)
+	}
+
+	t.Setenv("PAGER", "exit 7")
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "-t", "work"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected pager failure")
+	}
+	if err := run([]string{"--db", dbPath, "--no-pager", "-t", "work"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "| value |") {
+		t.Fatalf("direct output = %q", stdout.String())
+	}
+	stdout.Reset()
+	t.Setenv("PAGER", "")
+	if err := run([]string{"--db", dbPath, "-t", "work"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(stdout.String(), "| value |") {
+		t.Fatalf("output without PAGER = %q", stdout.String())
+	}
+}
+
+func TestPagerEarlyExit(t *testing.T) {
+	t.Setenv("PAGER", "exit 0")
+	sheets := []store.Sheet{{Name: "sheet", Columns: []string{"value"}, Rows: [][]any{{strings.Repeat("x", 1<<20)}}}}
+	if err := displaySheets(io.Discard, io.Discard, sheets, false); err != nil {
+		t.Fatalf("pager exited successfully: %v", err)
 	}
 }
 

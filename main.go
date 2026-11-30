@@ -6,11 +6,13 @@ import (
 	"html"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
-	"github.com/noborus/stackmemo/internal/store"
+	"github.com/noborus/sheetmemo/internal/store"
 )
 
 type options struct {
@@ -21,11 +23,12 @@ type options struct {
 	help    bool
 	csv     store.CSVOptions
 	csvOpts bool
+	noPager bool
 }
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
-		fmt.Fprintln(os.Stderr, "stackmemo:", err)
+		fmt.Fprintln(os.Stderr, "sheetmemo:", err)
 		os.Exit(1)
 	}
 }
@@ -108,7 +111,7 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 			return errors.New("CSV input options require the import command")
 		}
 		if len(opts.args) != 0 {
-			return errors.New("no command specified; use `stackmemo -t TAG` to display sheets")
+			return errors.New("no command specified; use `sheetmemo -t TAG` to display sheets")
 		}
 		db, err := store.Open(opts.dbPath)
 		if err != nil {
@@ -119,7 +122,7 @@ func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) erro
 		if err != nil {
 			return err
 		}
-		return writeSheets(stdout, sheets)
+		return displaySheets(stdout, stderr, sheets, opts.noPager)
 	default:
 		return fmt.Errorf("unknown command %q", opts.command)
 	}
@@ -135,6 +138,8 @@ func parseArgs(args []string) (options, error) {
 			return opts, nil
 		case arg == "-h" || arg == "--help":
 			opts.help = true
+		case arg == "--no-pager":
+			opts.noPager = true
 		case arg == "-ih":
 			opts.csv.Header = true
 			opts.csvOpts = true
@@ -201,7 +206,7 @@ func isCommand(value string) bool {
 }
 
 func defaultDatabasePath() (string, error) {
-	if path := os.Getenv("STACKMEMO_DB"); path != "" {
+	if path := os.Getenv("SHEETMEMO_DB"); path != "" {
 		return path, nil
 	}
 	dataHome := os.Getenv("XDG_DATA_HOME")
@@ -212,7 +217,38 @@ func defaultDatabasePath() (string, error) {
 		}
 		dataHome = filepath.Join(home, ".local", "share")
 	}
-	return filepath.Join(dataHome, "stackmemo", "stackmemo.db"), nil
+	return filepath.Join(dataHome, "sheetmemo", "sheetmemo.db"), nil
+}
+
+func displaySheets(stdout, stderr io.Writer, sheets []store.Sheet, noPager bool) error {
+	pager := os.Getenv("PAGER")
+	if noPager || strings.TrimSpace(pager) == "" {
+		return writeSheets(stdout, sheets)
+	}
+	cmd := exec.Command("sh", "-c", pager)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("open pager input: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		input.Close()
+		return fmt.Errorf("start pager: %w", err)
+	}
+	writeErr := writeSheets(input, sheets)
+	closeErr := input.Close()
+	waitErr := cmd.Wait()
+	if waitErr != nil {
+		return fmt.Errorf("pager failed: %w", waitErr)
+	}
+	if writeErr != nil && !errors.Is(writeErr, syscall.EPIPE) {
+		return fmt.Errorf("write to pager: %w", writeErr)
+	}
+	if closeErr != nil && !errors.Is(closeErr, syscall.EPIPE) {
+		return fmt.Errorf("close pager input: %w", closeErr)
+	}
+	return nil
 }
 
 func writeSheets(w io.Writer, sheets []store.Sheet) error {
@@ -283,14 +319,15 @@ func escapeMarkdown(value string) string {
 
 func printUsage(w io.Writer) {
 	fmt.Fprintln(w, `	Usage:
-	  stackmemo [--db PATH] -t TAG [-t TAG ...]
-	  stackmemo [--db PATH] init
-	  stackmemo [--db PATH] import -t TAG [-t TAG ...] [-ih] [-id DELIMITER] [-ir N] [-is N] [-inull VALUE] FILE
-	  stackmemo [--db PATH] drop UUID
+	  sheetmemo [--db PATH] [--no-pager] -t TAG [-t TAG ...]
+	  sheetmemo [--db PATH] init
+	  sheetmemo [--db PATH] import -t TAG [-t TAG ...] [-ih] [-id DELIMITER] [-ir N] [-is N] [-inull VALUE] FILE
+	  sheetmemo [--db PATH] drop UUID
 
 	With no command, display all sheets that have every specified tag as Markdown tables.
 	At least one tag is required when displaying sheets.
-	The database defaults to $STACKMEMO_DB or $XDG_DATA_HOME/stackmemo/stackmemo.db.
+	Sheet output uses $PAGER when set; --no-pager writes directly to standard output.
+	The database defaults to $SHEETMEMO_DB or $XDG_DATA_HOME/sheetmemo/sheetmemo.db.
 	Import CSV into a new sheet; use - for standard input.
 	CSV defaults to no header and columns c1, c2, ...; -ih uses the first row as column names.
 	-id sets the delimiter, -ir the number of records to preread, -is records to skip,

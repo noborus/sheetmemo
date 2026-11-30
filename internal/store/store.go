@@ -52,7 +52,7 @@ func Initialize(path string) error {
 
 func Open(path string) (*DB, error) {
 	if _, err := os.Stat(path); err != nil {
-		return nil, fmt.Errorf("open database %q: %w (run `stackmemo init` first)", path, err)
+		return nil, fmt.Errorf("open database %q: %w (run `sheetmemo init` first)", path, err)
 	}
 	db, err := open(path, "rw")
 	if err != nil {

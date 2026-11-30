@@ -1,4 +1,4 @@
-module github.com/noborus/stackmemo
+module github.com/noborus/sheetmemo
 
 go 1.26.0
 
