@@ -1,4 +1,4 @@
-package main
+package cmd
 
 import (
 	"bytes"
@@ -14,37 +14,17 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-func TestParseArgs(t *testing.T) {
-	tests := []struct {
-		name string
-		args []string
-		want options
-	}{
-		{
-			name: "default command with tags",
-			args: []string{"-t", "work", "--tag=urgent"},
-			want: options{tags: []string{"work", "urgent"}},
-		},
-		{
-			name: "init with database",
-			args: []string{"init", "--db", "./sheets.db"},
-			want: options{command: "init", dbPath: "./sheets.db"},
-		},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got, err := parseArgs(test.args)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got.command != test.want.command ||
-				got.dbPath != test.want.dbPath ||
-				!equalStrings(got.tags, test.want.tags) ||
-				!equalStrings(got.args, test.want.args) {
-				t.Fatalf("parseArgs() = %+v, want %+v", got, test.want)
-			}
-		})
-	}
+func run(args []string, stdout, stderr io.Writer) error {
+	return runWithInput(args, os.Stdin, stdout, stderr)
+}
+
+func runWithInput(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	cmd := newRootCommand()
+	cmd.SetIn(stdin)
+	cmd.SetOut(stdout)
+	cmd.SetErr(stderr)
+	cmd.SetArgs(args)
+	return cmd.Execute()
 }
 
 func TestRenamedDatabasePaths(t *testing.T) {
@@ -102,7 +82,7 @@ func TestRunImportCSV(t *testing.T) {
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	if err := run([]string{"--db", dbPath, "import", "-ih", "-t", "work", path}, &stdout, &stderr); err != nil {
+	if err := run([]string{"--db", dbPath, "import", "--header", "-t", "work", path}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(stdout.String(), "Imported ") {
@@ -120,7 +100,7 @@ func TestRunImportCSV(t *testing.T) {
 	if err := runWithInput([]string{"--db", dbPath, "import", "-t", "stdin", "-"}, strings.NewReader("a\nb,c\n"), &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stderr.String(), "1 rows had extra columns truncated") {
+	if !strings.Contains(stderr.String(), "1 rows had extra columns truncated; increase --preread") {
 		t.Fatalf("missing truncation warning: %q", stderr.String())
 	}
 }
@@ -133,7 +113,7 @@ func TestRunImportCSVOptions(t *testing.T) {
 		t.Fatal(err)
 	}
 	stdout.Reset()
-	args := []string{"--db", dbPath, "import", "-t", "options", "-ih", "-id", `\t`, "-is", "1", "-ir", "2", "-inull", "", "-"}
+	args := []string{"--db", dbPath, "import", "-t", "options", "-H", "-d", `\t`, "-s", "1", "-r", "2", "-n", "", "-"}
 	if err := runWithInput(args, strings.NewReader("skip\nname\t\none\t\tthree\n"), &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
@@ -145,14 +125,73 @@ func TestRunImportCSVOptions(t *testing.T) {
 		t.Fatalf("output = %q, stderr = %q", stdout.String(), stderr.String())
 	}
 	for _, args := range [][]string{
-		{"import", "-t", "x", "-ir", "0", "-"},
-		{"import", "-t", "x", "-is", "-1", "-"},
-		{"import", "-t", "x", "-id", "ab", "-"},
-		{"-ih", "-t", "x"},
+		{"import", "-t", "x", "--preread", "0", "-"},
+		{"import", "-t", "x", "--skip", "-1", "-"},
+		{"import", "-t", "x", "--delimiter", "ab", "-"},
+		{"--header", "-t", "x"},
 	} {
 		if err := runWithInput(args, strings.NewReader("a"), &stdout, &stderr); err == nil {
 			t.Errorf("run(%v) succeeded, want error", args)
 		}
+	}
+}
+
+func TestImportLongFlagsAndGlobalFlags(t *testing.T) {
+	t.Setenv("PAGER", "")
+	dbPath := filepath.Join(t.TempDir(), "db")
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"init", "--db", dbPath}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	args := []string{
+		"--db", dbPath, "--tag", "one,two", "import", "--tag", "other",
+		"--header", "--delimiter", `\t`, "--skip", "1",
+		"--preread", "2", "--null", "", "-",
+	}
+	if err := runWithInput(args, strings.NewReader("skip\nname\tvalue\none\t\n"), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	sheets, err := db.Sheets([]string{"one,two", "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sheets) != 1 || len(sheets[0].Rows) != 1 || len(sheets[0].Rows[0]) != 2 ||
+		sheets[0].Rows[0][0] != "one" || sheets[0].Rows[0][1] != nil {
+		t.Fatalf("unexpected imported sheets: %#v", sheets)
+	}
+	if stderr.Len() != 0 {
+		t.Fatalf("unexpected stderr: %q", stderr.String())
+	}
+}
+
+func TestCommandFlagsAndHelp(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"import", "--help"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"--header", "--delimiter", "--preread", "--skip", "--null"} {
+		if !strings.Contains(stdout.String(), flag) {
+			t.Errorf("import help does not contain %s: %q", flag, stdout.String())
+		}
+	}
+	for _, args := range [][]string{
+		{"import", "-ih", "-"},
+		{"import", "-id", ",", "-"},
+		{"--header", "import", "-"},
+		{"drop", "--header", "name"},
+	} {
+		if err := run(args, &stdout, &stderr); err == nil {
+			t.Errorf("run(%v) succeeded, want flag error", args)
+		}
+	}
+	if err := run([]string{"import", "-t", "work", "--", "--sheetmemo-test-missing.csv"}, &stdout, &stderr); err == nil || !strings.Contains(err.Error(), "open CSV") {
+		t.Fatalf("argument after --: got %v, want CSV file error", err)
 	}
 }
 
@@ -172,7 +211,7 @@ func TestRunDrop(t *testing.T) {
 		{"--db", dbPath, "drop"},
 		{"--db", dbPath, "drop", name, "extra"},
 		{"--db", dbPath, "drop", "-t", "work", name},
-		{"--db", dbPath, "drop", "-ih", name},
+		{"--db", dbPath, "drop", "--header", name},
 	} {
 		if err := run(args, &stdout, &stderr); err == nil {
 			t.Errorf("run(%v) succeeded, want error", args)
@@ -281,7 +320,7 @@ func TestRunPager(t *testing.T) {
 	if err := run([]string{"--db", dbPath, "-t", "work"}, &stdout, &stderr); err == nil {
 		t.Fatal("expected pager failure")
 	}
-	if err := run([]string{"--db", dbPath, "--no-pager", "-t", "work"}, &stdout, &stderr); err != nil {
+	if err := run([]string{"-D", dbPath, "-P", "-t", "work"}, &stdout, &stderr); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(stdout.String(), "| value |") {
@@ -303,16 +342,4 @@ func TestPagerEarlyExit(t *testing.T) {
 	if err := displaySheets(io.Discard, io.Discard, sheets, false); err != nil {
 		t.Fatalf("pager exited successfully: %v", err)
 	}
-}
-
-func equalStrings(left, right []string) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
 }
