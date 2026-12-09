@@ -86,6 +86,43 @@ func newRootCommand() *cobra.Command {
 	importFlags.IntVarP(&opts.skip, "skip", "s", 0, "number of CSV records to skip")
 	importFlags.StringVarP(&opts.null, "null", "n", "", "CSV value to convert to SQL NULL")
 
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List tags or sheet tables",
+	}
+	listCmd.AddCommand(
+		&cobra.Command{
+			Use:   "tags",
+			Short: "List all tags",
+			Args: func(_ *cobra.Command, args []string) error {
+				if len(args) != 0 || len(opts.tags) != 0 {
+					return errors.New("list tags does not accept arguments or tags")
+				}
+				return nil
+			},
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				return listValues(cmd, opts, func(db *store.DB) ([]string, error) {
+					return db.Tags()
+				})
+			},
+		},
+		&cobra.Command{
+			Use:   "tables",
+			Short: "List all sheet tables",
+			Args: func(_ *cobra.Command, args []string) error {
+				if len(args) != 0 || len(opts.tags) != 0 {
+					return errors.New("list tables does not accept arguments or tags")
+				}
+				return nil
+			},
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				return listValues(cmd, opts, func(db *store.DB) ([]string, error) {
+					return db.Tables()
+				})
+			},
+		},
+	)
+
 	root.AddCommand(
 		&cobra.Command{
 			Use:   "init",
@@ -108,6 +145,7 @@ func newRootCommand() *cobra.Command {
 				return err
 			},
 		},
+		listCmd,
 		importCmd,
 		&cobra.Command{
 			Use:   "drop UUID",
@@ -137,6 +175,28 @@ func newRootCommand() *cobra.Command {
 		},
 	)
 	return root
+}
+
+func listValues(cmd *cobra.Command, opts options, query func(*store.DB) ([]string, error)) error {
+	path, err := opts.databasePath()
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(path)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	values, err := query(db)
+	if err != nil {
+		return err
+	}
+	for _, value := range values {
+		if _, err := fmt.Fprintln(cmd.OutOrStdout(), value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func importCSV(cmd *cobra.Command, filename string, opts options) error {

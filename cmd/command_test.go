@@ -105,6 +105,43 @@ func TestRunImportCSV(t *testing.T) {
 	}
 }
 
+func TestRunList(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "db")
+	var stdout, stderr bytes.Buffer
+	if err := run([]string{"--db", dbPath, "init"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	stdout.Reset()
+	if err := runWithInput([]string{"--db", dbPath, "import", "-t", "work", "-t", "urgent", "-"}, strings.NewReader("value\n"), &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	name := strings.TrimSpace(strings.TrimPrefix(stdout.String(), "Imported "))
+
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "list", "tags"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stdout.String(), "urgent\nwork\n"; got != want {
+		t.Fatalf("list tags output = %q, want %q", got, want)
+	}
+	stdout.Reset()
+	if err := run([]string{"--db", dbPath, "list", "tables"}, &stdout, &stderr); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := stdout.String(), name+"\n"; got != want {
+		t.Fatalf("list tables output = %q, want %q", got, want)
+	}
+	for _, args := range [][]string{
+		{"--db", dbPath, "list", "tags", "extra"},
+		{"--db", dbPath, "list", "tags", "-t", "work"},
+		{"--db", dbPath, "list", "tables", "-t", "work"},
+	} {
+		if err := run(args, &stdout, &stderr); err == nil {
+			t.Errorf("run(%v) succeeded, want error", args)
+		}
+	}
+}
+
 func TestRunImportCSVOptions(t *testing.T) {
 	t.Setenv("PAGER", "")
 	dbPath := filepath.Join(t.TempDir(), "db")

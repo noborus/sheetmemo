@@ -25,6 +25,13 @@ sheetmemo -t work
 sheetmemo -t work -t urgent
 ```
 
+List available tags or sheet tables:
+
+```sh
+sheetmemo list tags
+sheetmemo list tables
+```
+
 Sheet output is passed to the command in `$PAGER` when it is set (including
 when output is redirected). `$PAGER` is interpreted by `sh`, so it can include
 arguments. If `$PAGER` is unset or empty, output is written directly. Use
