@@ -69,6 +69,46 @@ func TestSheetsByTags(t *testing.T) {
 	}
 }
 
+func TestTagsAndTables(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sheets.db")
+	if err := Initialize(path); err != nil {
+		t.Fatal(err)
+	}
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	const first = "0192f0a0-7c00-7000-8000-000000000001"
+	const second = "0192f0a0-7c00-7000-8000-000000000002"
+	if _, err := db.db.Exec(`
+		CREATE TABLE "` + second + `" (value TEXT);
+		CREATE TABLE "` + first + `" (value TEXT);
+		INSERT INTO sheet_tags(sheet_name, tag) VALUES
+			('` + second + `', 'work'),
+			('` + first + `', 'urgent'),
+			('` + first + `', 'work');
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	tags, err := db.Tags()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"urgent", "work"}; !equalStrings(tags, want) {
+		t.Fatalf("Tags() = %v, want %v", tags, want)
+	}
+	tables, err := db.Tables()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{first, second}; !equalStrings(tables, want) {
+		t.Fatalf("Tables() = %v, want %v", tables, want)
+	}
+}
+
 func TestDrop(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "sheets.db")
 	if err := Initialize(path); err != nil {
@@ -156,4 +196,16 @@ func TestSheetsErrors(t *testing.T) {
 	if _, err := db.Sheets([]string{"bad"}); err == nil {
 		t.Fatal("Sheets(invalid sheet name) succeeded, want validation error")
 	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
 }

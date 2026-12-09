@@ -5,6 +5,9 @@ all: build
 build:
 	go build -o sheetmemo .
 
+install:
+	go install .
+
 test:
 	go test ./...
 

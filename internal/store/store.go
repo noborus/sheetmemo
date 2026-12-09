@@ -147,6 +147,42 @@ func (db *DB) Sheets(tags []string) ([]Sheet, error) {
 	return sheets, nil
 }
 
+func (db *DB) Tags() ([]string, error) {
+	return db.listValues(`SELECT DISTINCT tag FROM sheet_tags ORDER BY tag`, "list tags")
+}
+
+func (db *DB) Tables() ([]string, error) {
+	return db.listValues(
+		`SELECT name FROM sqlite_master
+		WHERE type = 'table' AND name != 'sheet_tags' AND name NOT LIKE 'sqlite_%'
+		ORDER BY name`,
+		"list tables",
+	)
+}
+
+func (db *DB) listValues(query, operation string) ([]string, error) {
+	rows, err := db.db.Query(query)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", operation, err)
+	}
+	defer rows.Close()
+	var values []string
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			return nil, fmt.Errorf("%s: read value: %w", operation, err)
+		}
+		values = append(values, value)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("%s: iterate values: %w", operation, err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("%s: close results: %w", operation, err)
+	}
+	return values, nil
+}
+
 func (db *DB) Drop(name string) error {
 	if !uuidV7Pattern.MatchString(name) {
 		return fmt.Errorf("invalid UUIDv7 sheet name %q", name)
